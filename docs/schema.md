@@ -117,11 +117,11 @@ CREATE TABLE public.aportes (
 --      lo vuelca => lecturas lentas. off mantiene lecturas rapidas (costo: escrituras
 --      algo mas pesadas). El VACUUM vuelca el pending list actual una vez.
 --   3) statement_timeout del rol: aun con el indice, un bloque con claves foneticas
---      cortas y comunes puede unir+serializar (json_agg, select=* incluye raw_json) un
---      resultado grande y agotar un timeout corto => 500 (SQLSTATE 57014, "canceling
---      statement due to statement timeout"). El fetch es NO fatal (degrada a bloqueo
---      solo-pagina), pero la degradacion persiste hasta que la corrida deja de agotar
---      el timeout.
+--      cortas y comunes puede unir+serializar (json_agg) un resultado grande y agotar
+--      un timeout corto => 500 (SQLSTATE 57014, "canceling statement due to statement
+--      timeout"). Desde #337 (ADR 0011) el select ya no arrastra raw_json (sobre +
+--      embed del proxy tipado), lo que reduce mucho el peso por fila; el fetch sigue
+--      siendo NO fatal (degrada a bloqueo solo-pagina) y troceado.
 -- APLICADO por el mantenedor en Supabase (va en el cuerpo del PR; DataVenezuela/
 -- dataVenezuela es ref muerta, sin migracion cruzada). CREATE INDEX CONCURRENTLY para
 -- no bloquear escrituras de staging.

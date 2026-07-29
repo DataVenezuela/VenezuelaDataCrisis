@@ -51,13 +51,16 @@ from scrapers.dedup.blocking import build_blocks
 from scrapers.dedup.clustering import find_candidates
 from scrapers.dedup import specs
 from scrapers.dedup.fingerprint import FINGERPRINT_VERSION
+from scrapers.jobs.materializer import _CURSOR_PATH as _MATERIALIZE_STATE_PATH
 from scrapers.jobs.ports import ConsolidationDataPort, FakeInMemoryAdapter, Record
 from scrapers.jobs.supabase_adapter import (
     _CURSOR_PATH,
     _CURSOR_UPSERT_PATH,
     _ROLE_HINT,
+    PERSON_EMBED_SELECT,
     SupabaseConsolidationAdapter,
     SupabaseConsolidationConfig,
+    flatten_person_embed,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -75,9 +78,10 @@ _INITIAL_CURSOR = ("1970-01-01T00:00:00Z", "00000000-0000-0000-0000-000000000000
 #  2) Costo por statement: cada rama del OR es un @> sobre aportes (jsonb, indice
 #     GIN aportes_block_keys_gin). Aun con el indice, un chunk grande cuyas claves
 #     matcheen muchas filas (p.ej. claves foneticas cortas y comunes) une+serializa
-#     via json_agg un resultado enorme con ``select=*`` (incluye raw_json) y excede
-#     el statement_timeout del rol consolidation_job => 500 (SQLSTATE 57014). Ver
-#     docs/schema.md.
+#     via json_agg un resultado grande y puede exceder el statement_timeout del rol
+#     consolidation_job => 500 (SQLSTATE 57014). Ver docs/schema.md. ADR 0011 alivio
+#     el peso por fila (el select embed ya no arrastra raw_json), pero el limite de
+#     URL y el costo por rama del OR siguen: el troceo se mantiene.
 # Como el fetch de companeros es NO fatal, ese fallo degradaria en silencio a
 # bloqueo solo-pagina (justo el caso "peor que el rescan completo"). Se trocea en
 # grupos chicos (menos ramas y menos filas por statement) y se une por id. 10
@@ -557,6 +561,7 @@ class SupabasePersonDedupAdapter:
         self,
         config: PersonConsolidationConfig,
         cursor: tuple[str, str],
+        watermark: tuple[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Lee un batch estable de aportes NUEVOS con cursor (created_at, id).
 
@@ -567,17 +572,35 @@ class SupabasePersonDedupAdapter:
         completitud nuevo-vs-viejo la aporta ``fetch_partners_by_block_keys`` (trae
         los companeros historicos de cada bloque IGNORANDO la frontera), y la
         idempotencia del write la garantiza ``find_existing_candidates``.
+
+        ADR 0011 / #337: ``aportes`` sigue siendo la tabla conductora (keyset y
+        orden intactos), pero el select es de sobre + embed del proxy tipado
+        (``PERSON_EMBED_SELECT``) — ``raw_json`` no se pide. Cada fila vuelve ya
+        aplanada (``flatten_person_embed``). Si se pasa ``watermark`` (el cursor
+        durable del materializer), la pagina se acota a ``(created_at, id) <=
+        watermark``: junto con el tope al persistir la frontera, garantiza que una
+        fila materializada tarde nunca quede detras de un cursor ya avanzado.
         """
         last_created_at, last_id = cursor
+        # Frontera inferior (exclusiva) del keyset + tope superior (inclusivo) en
+        # el watermark. PostgREST no admite dos parametros ``or=`` en un mismo
+        # request, asi que ambos rangos van como ramas de un ``and=(...)``.
+        clauses = [
+            f"or(created_at.gt.{last_created_at},"
+            f"and(created_at.eq.{last_created_at},id.gt.{last_id}))"
+        ]
+        if watermark is not None:
+            wm_created_at, wm_id = watermark
+            clauses.append(
+                f"or(created_at.lt.{wm_created_at},"
+                f"and(created_at.eq.{wm_created_at},id.lte.{wm_id}))"
+            )
         response = self._client.get(
             "/rest/v1/aportes",
             params={
-                "select": "*",
+                "select": PERSON_EMBED_SELECT,
                 "entity_type": f"eq.{config.entity_type}",
-                "or": (
-                    f"(created_at.gt.{last_created_at},"
-                    f"and(created_at.eq.{last_created_at},id.gt.{last_id}))"
-                ),
+                "and": f"({','.join(clauses)})",
                 "order": "created_at.asc,id.asc",
                 "limit": str(config.batch_size),
             },
@@ -586,7 +609,7 @@ class SupabasePersonDedupAdapter:
         payload = response.json()
         if not isinstance(payload, list):
             raise TypeError("Supabase aportes response must be a list")
-        return payload
+        return [flatten_person_embed(row) for row in payload if isinstance(row, dict)]
 
     def fetch_partners_by_block_keys(
         self,
@@ -607,6 +630,12 @@ class SupabasePersonDedupAdapter:
         limite de URL del proxy (una pagina grande produce ~1000 claves) y se
         unen los resultados dedup por id. Si un chunk falla, propaga la excepcion
         (el caller ``_fetch_block_partners`` la maneja como no fatal).
+
+        ADR 0011 / #337: mismo select de sobre + embed que ``fetch_batch`` (sin
+        ``raw_json``; la contencion GIN sobre ``block_keys`` no cambia). Un
+        companero aun no materializado queda fuera por el ``!inner``; ese aporte
+        entra al scoring cuando el cursor (acotado al watermark) lo alcance como
+        fila nueva, asi que la arista se emite igual, solo mas tarde.
         """
         if not block_keys:
             return []
@@ -617,7 +646,7 @@ class SupabasePersonDedupAdapter:
             response = self._client.get(
                 "/rest/v1/aportes",
                 params={
-                    "select": "*",
+                    "select": PERSON_EMBED_SELECT,
                     "entity_type": "eq.person",
                     "or": f"({cs_clauses})",
                 },
@@ -626,7 +655,10 @@ class SupabasePersonDedupAdapter:
             payload = response.json()
             if not isinstance(payload, list):
                 raise TypeError("Supabase aportes response must be a list")
-            for row in payload:
+            for raw_row in payload:
+                if not isinstance(raw_row, dict):
+                    continue
+                row = flatten_person_embed(raw_row)
                 rid = row.get("id")
                 # Un companero puede matchear claves de varios chunks; dedup por id.
                 if rid is not None:
@@ -677,6 +709,55 @@ class SupabasePersonDedupAdapter:
         if response.status_code != 200:
             _LOGGER.warning(
                 "person consolidation: lectura de cursor status %s; scan completo",
+                response.status_code,
+            )
+            return None
+        try:
+            rows = response.json()
+        except ValueError:
+            return None
+        if isinstance(rows, list) and rows:
+            created_at = rows[0].get("cursor_created_at")
+            cursor_id = rows[0].get("cursor_id")
+            if isinstance(created_at, str) and created_at and cursor_id:
+                return (created_at, str(cursor_id))
+        return None
+
+    def read_materialize_watermark(self) -> tuple[str, str] | None:
+        """Watermark ``(created_at, id)`` del materializer; None => desconocido.
+
+        Lee el cursor durable de ``silver_materialize_state`` (fila singleton que
+        el materializer solo avanza tras confirmar cada pagina proyectada, ver
+        ``materializer._read_cursor``). ADR 0011 (#337): la frontera de
+        consolidacion nunca rebasa este watermark; como ``persons`` no tiene
+        columna de timestamp, es la unica senal de hasta donde llego la
+        proyeccion. Con watermark desconocido (tabla ausente, sin permiso, error
+        de red o materializer que nunca corrio) devuelve None y el caller procesa
+        la ventana visible SIN persistir la frontera (correcto sobre progreso).
+        """
+        try:
+            response = self._client.get(
+                _MATERIALIZE_STATE_PATH,
+                params={"select": "cursor_created_at,cursor_id", "limit": "1"},
+            )
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            _LOGGER.warning(
+                "person consolidation: no se pudo leer el watermark del "
+                "materializer (%s)",
+                type(exc).__name__,
+            )
+            return None
+        if response.status_code in (401, 403):
+            _LOGGER.warning(
+                "person consolidation: sin permiso para leer el watermark del "
+                "materializer (status %s); %s (SELECT sobre silver_materialize_state)",
+                response.status_code, _ROLE_HINT,
+            )
+            return None
+        if response.status_code != 200:
+            _LOGGER.warning(
+                "person consolidation: lectura del watermark del materializer "
+                "status %s",
                 response.status_code,
             )
             return None
@@ -935,6 +1016,11 @@ def run_person_consolidation(
 ) -> PersonConsolidationResult:
     """Run Person dedup candidate generation end-to-end.
 
+    ADR 0011 (#337): el dominio entra SOLO por el proxy tipado (embed
+    ``persons!inner``, sin ``raw_json``) y la frontera durable nunca rebasa el
+    watermark del materializer (``silver_materialize_state``): el atraso de la
+    proyeccion es latencia, nunca filas saltadas.
+
     Si el caller inyecta un ``client`` (tests), el caller es dueno de cerrarlo.
     Si no, este runner arma el adapter via ``from_config`` (abre un httpx.Client
     propio) y lo cierra en un ``finally`` para no dejar el client sin cerrar.
@@ -951,11 +1037,26 @@ def run_person_consolidation(
     # tabla consolidation_state falta/rechaza, read_cursor degrada a None => scan
     # completo (seguro, nunca el 400 de consolidated_at).
     cursor = adapter.read_cursor(config.entity_type) or _INITIAL_CURSOR
+    # ADR 0011 (#337): tope de watermark. `persons` no tiene columna de timestamp,
+    # asi que sin este tope una fila materializada TARDE (aporte viejo, proyeccion
+    # posterior al paso del cursor) quedaria detras de una frontera ya avanzada y
+    # se saltaria para siempre. Acotando el fetch (y por lo tanto los writes de
+    # cursor) al watermark, el atraso del materializer es pura latencia. Se lee
+    # UNA vez por corrida: un watermark que avanza a mitad de corrida se aprovecha
+    # recien en la proxima (mas simple y igual de correcto).
+    watermark = adapter.read_materialize_watermark()
+    if watermark is None:
+        _LOGGER.warning(
+            "person consolidation: watermark del materializer desconocido "
+            "(silver_materialize_state ausente/inaccesible/vacia); se procesa la "
+            "ventana visible via el embed pero NO se persiste la frontera (la "
+            "proxima corrida re-escanea; los writes son idempotentes)"
+        )
 
     try:
         while True:
             try:
-                rows = adapter.fetch_batch(config, cursor)
+                rows = adapter.fetch_batch(config, cursor, watermark)
             except Exception as exc:
                 result.errors.append(f"fetch_error: {exc}")
                 break
@@ -997,13 +1098,18 @@ def run_person_consolidation(
             # arranca aca en vez de re-escanear; los companeros historicos siguen
             # visibles via fetch_partners_by_block_keys, asi que un duplicado tardio
             # aun bloquea contra registros ya procesados. Best-effort: si la tabla
-            # falta/rechaza, write_cursor degrada (la corrida sigue).
+            # falta/rechaza, write_cursor degrada (la corrida sigue). Tope de
+            # watermark (ADR 0011): el fetch ya viene acotado a (created_at, id) <=
+            # watermark, asi que esta frontera nunca lo rebasa; con watermark
+            # desconocido NO se persiste (avanzar sin saber hasta donde proyecto el
+            # materializer re-crearia el skip permanente de la fila tardia).
             last_row = rows[-1]
             cursor = (
                 str(last_row.get("created_at", _INITIAL_CURSOR[0])),
                 str(last_row.get("id", _INITIAL_CURSOR[1])),
             )
-            adapter.write_cursor(config.entity_type, cursor[0], cursor[1])
+            if watermark is not None:
+                adapter.write_cursor(config.entity_type, cursor[0], cursor[1])
             if len(rows) < config.batch_size:
                 break
     finally:

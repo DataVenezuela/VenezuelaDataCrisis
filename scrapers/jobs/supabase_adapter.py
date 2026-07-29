@@ -47,10 +47,19 @@ supuestos. Ver ``_CANONICAL_COLUMNS`` y ``fetch_aportes_page`` para las
 columnas exactas. IMPORTANTE: ``aportes.trust_tier`` NO existe en ninguna
 migracion publicada; la decision del equipo (tier como columna de aportes,
 A=1..D=4, menor gana) DEPENDE de una migracion de backend aun pendiente. El
-adapter la lee de todos modos (`select=*`) y degrada de forma segura si falta
-(ver ``_MISSING_TRUST_TIER``). Lo mismo aplica a ``fetched_at`` y
-``confidence_score``, que en el schema real viven en otras tablas (person_sources
-/ persons / acopio_centers), no en ``aportes``.
+adapter degrada de forma segura si falta (ver ``_MISSING_TRUST_TIER``). Lo mismo
+aplica a ``fetched_at`` y ``confidence_score``, que en el schema real viven en
+otras tablas (person_sources / persons / acopio_centers), no en ``aportes``.
+
+RUTA DE LECTURA (ADR 0011 / #337)
+---------------------------------
+El consolidador NUNCA pide ni parsea ``aportes.raw_json``: selecciona solo
+columnas del sobre (``_ENVELOPE_SELECT``) y, para person, trae el dominio
+UNICAMENTE via embed del proxy tipado (``PERSON_EMBED_SELECT``,
+``persons!inner(...)``, PK compartida ``persons.person_record_id = aportes.id``).
+Menos superficie de PII en memoria y payloads mucho menores (el peso de
+``raw_json`` con ``select=*`` alimento el statement timeout 57014 del fetch de
+companeros, ver PR #334).
 """
 
 from __future__ import annotations
@@ -139,21 +148,67 @@ _CANONICAL_COLUMNS: dict[str, frozenset[str]] = {
 }
 
 # Campos que el job necesita del aporte, mapeados a los nombres del Record que
-# consume la logica pura (pick_winner / canonical_from_winner). Las claves son
-# los nombres REALES de columna de public.aportes (0001 + 0008); los valores son
-# las claves del Record. raw_json -> payload es el unico rename semantico.
-#   - id, created_at, source_id, entity_type, dedup_hash: 0001 / 0008.
-#   - raw_json: 0001 (el contenido canonico que dejo el exporter).
+# consume la logica pura (pick_winner). Las claves son los nombres REALES de
+# columna de public.aportes (0001 + 0008); los valores son las claves del Record.
+# ADR 0011 / #337: raw_json ya NO se mapea (el consolidador no lo pide ni lo
+# parsea; el dominio entra solo por los proxies tipados).
 # trust_tier / fetched_at / confidence_score se agregan aparte porque NO son
-# columnas garantizadas de aportes (ver docstring del modulo y _read_optional).
+# columnas garantizadas de aportes (ver docstring del modulo).
 _APORTE_FIELD_MAP: dict[str, str] = {
     "id": "id",
     "created_at": "created_at",
     "source_id": "source_id",
     "entity_type": "entity_type",
     "dedup_hash": "dedup_hash",
-    "raw_json": "payload",
 }
+
+# Columnas del sobre de aportes que el consolidador pide explicitamente
+# (ADR 0011 / #337): el dominio no viaja aqui — nada de raw_json. Todas existen
+# en el schema real (guard en test_supabase_adapter_contract).
+_ENVELOPE_SELECT = "id,created_at,source_id,entity_type,dedup_hash,block_keys"
+
+# Proxy tipado de person (ADR 0011 / #337): columnas de public.persons que el
+# scoring de dedup consume (scrapers/dedup/similarity.py + blocking.py, ver
+# docs/schema.md). El consolidador las trae UNICAMENTE via embed del proxy:
+# como persons.person_record_id (PK) = aportes.id (PK compartida), PostgREST
+# detecta la relacion uno-a-uno y devuelve el embed como objeto. El !inner
+# ademas filtra aportes aun no materializados (sin fila proxy no hay dominio
+# que puntuar); el tope de watermark del caller garantiza que eso sea latencia,
+# no perdida.
+PERSON_PROXY_COLUMNS: tuple[str, ...] = (
+    "event_id",
+    "full_name",
+    "cedula_hmac",
+    "cedula_partial",
+    "cedula_partial_pattern",
+    "identity_kind",
+    "age_range",
+    "last_known_location",
+    "status",
+)
+PERSON_EMBED_SELECT = (
+    "id,created_at,block_keys,persons!inner(" + ",".join(PERSON_PROXY_COLUMNS) + ")"
+)
+
+
+def flatten_person_embed(row: dict[str, object]) -> dict[str, object]:
+    """Aplana el embed ``persons`` de una fila de aportes al nivel superior.
+
+    La logica pura de dedup (build_blocks / similarity_score) lee los campos
+    tipados como claves de primer nivel; esta funcion funde el objeto embebido
+    con el sobre. El sobre tiene precedencia ante una colision de claves (id,
+    created_at y block_keys son del sobre por contrato). PostgREST devuelve el
+    embed uno-a-uno como objeto; se tolera tambien lista (0 o 1 filas) por si
+    la deteccion de la relacion cambiara con la version del servidor.
+    """
+    embedded = row.get("persons")
+    if isinstance(embedded, list):
+        embedded = embedded[0] if embedded and isinstance(embedded[0], dict) else None
+    flat = {key: value for key, value in row.items() if key != "persons"}
+    if isinstance(embedded, dict):
+        for key, value in embedded.items():
+            flat.setdefault(key, value)
+    return flat
 
 # Marcador para "aportes.trust_tier ausente en la respuesta" (columna no migrada
 # aun). pick_winner lo trata como tier desconocido (rango 0, el mas bajo), asi que
@@ -361,6 +416,10 @@ class SupabaseConsolidationAdapter:
         docs/schema.md): el cursor es lo unico que pagina y el caller re-escanea el
         set completo desde el sentinela inicial en cada corrida. La idempotencia la
         da ``upsert_canonical`` (on_conflict=dedup_hash).
+
+        ADR 0011 / #337: el select es SOLO de sobre (``_ENVELOPE_SELECT``) — la
+        estrategia event/acopio agrupa por ``dedup_hash`` y no necesita dominio,
+        asi que ``raw_json`` no se pide ni se parsea.
         """
         slug, _ = _entity_tables(entity_type)
         last_created_at, last_id = cursor
@@ -368,7 +427,7 @@ class SupabaseConsolidationAdapter:
             "GET",
             _APORTES_PATH,
             params={
-                "select": "*",
+                "select": _ENVELOPE_SELECT,
                 "entity_type": f"eq.{slug}",
                 "or": (
                     f"(created_at.gt.{last_created_at},"
@@ -530,6 +589,10 @@ class SupabaseConsolidationAdapter:
         block_keys es jsonb (array de strings). PostgREST requiere sintaxis de
         array JSON para el operador de contencion (@>): cs.["clave"]. La forma
         cs.{clave} es para arrays de Postgres y produce JSON invalido contra jsonb.
+
+        ADR 0011 / #337: el dominio viene solo del embed del proxy tipado
+        (``PERSON_EMBED_SELECT``), nunca de ``raw_json``. Los campos tipados se
+        aplanan al nivel superior del Record (asi los consume el scoring).
         """
         if not block_keys:
             return []
@@ -538,7 +601,7 @@ class SupabaseConsolidationAdapter:
             "GET",
             _APORTES_PATH,
             params={
-                "select": "*",
+                "select": PERSON_EMBED_SELECT,
                 "entity_type": "eq.person",
                 "or": f"({cs_clauses})",
             },
@@ -547,7 +610,19 @@ class SupabaseConsolidationAdapter:
         payload = resp.json()
         if not isinstance(payload, list):
             raise TypeError("respuesta de aportes debe ser una lista")
-        return [_aporte_to_record(row) for row in payload if isinstance(row, dict)]
+        records: list[Record] = []
+        for row in payload:
+            if not isinstance(row, dict):
+                continue
+            flat = flatten_person_embed(row)
+            record = _aporte_to_record(flat)
+            # El scoring de person lee los campos tipados y block_keys como claves
+            # de primer nivel; _aporte_to_record solo mapea el sobre.
+            for key in ("block_keys", *PERSON_PROXY_COLUMNS):
+                if key in flat:
+                    record[key] = flat[key]
+            records.append(record)
+        return records
 
     # -- ciclo de vida --------------------------------------------------------
 
