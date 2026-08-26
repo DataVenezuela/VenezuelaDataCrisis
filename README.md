@@ -1,4 +1,4 @@
-# VenezuelaCrisisData
+# VenezuelaDataCrisis
 > Limpiemos los registros en esta crisis!
 
 Tras los terremotos del 24 de junio, miles de familias buscan a sus seres queridos en decenas de páginas distintas. La misma persona aparece en cuatro lugares con cuatro nombres distintos.  Este proyecto recolecta esos registros, los unifica en una base de datos limpia y deduplicada, y los expone via API para que cualquier dev pueda construir encima.
