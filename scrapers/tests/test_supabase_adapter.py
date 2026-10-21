@@ -5,8 +5,8 @@ Ningun test hace red real: el httpx.Client se construye con un
 que test_staging_exporter / test_consolidation_job). Cubre:
   - Config from_env: dry-run intencional, config parcial, HTTPS obligatorio.
   - fetch_aportes_page: paginacion por cursor keyset (created_at, id), filtros
-    PostgREST correctos (SIN consolidated_at), orden, limit, mapeo de columnas
-    reales (raw_json -> payload) y degradacion segura de trust_tier.
+    PostgREST correctos (SIN consolidated_at), orden, limit, select SOLO de sobre
+    (ADR 0011 / #337: sin raw_json) y degradacion segura de trust_tier.
   - upsert_canonical: on_conflict=dedup_hash + Prefer merge-duplicates y
     proyeccion SOLO sobre columnas canonicas reales.
   - winner-selection final: menor tier gana; desempate fetched_at desc; luego
@@ -28,6 +28,7 @@ from scrapers.jobs.supabase_adapter import (
     _MAX_RETRIES,
     SupabaseConsolidationAdapter,
     SupabaseConsolidationConfig,
+    flatten_person_embed,
 )
 
 _URL = "https://proj.supabase.co"
@@ -138,7 +139,9 @@ def test_fetch_envia_filtros_correctos() -> None:
     ]
     assert query["order"] == ["created_at.asc,id.asc"]
     assert query["limit"] == ["250"]
-    assert query["select"] == ["*"]
+    # ADR 0011 / #337: select SOLO de sobre; raw_json no se pide nunca.
+    assert query["select"] == ["id,created_at,source_id,entity_type,dedup_hash,block_keys"]
+    assert "raw_json" not in query["select"][0]
 
 
 def test_fetch_acopio_usa_slug_acopio_center() -> None:
@@ -155,13 +158,15 @@ def test_fetch_acopio_usa_slug_acopio_center() -> None:
 
 
 def test_fetch_mapea_columnas_reales_a_record() -> None:
+    # Fila con la forma que devuelve el select de sobre (ADR 0011 / #337):
+    # solo columnas reales del envelope, sin raw_json.
     row = {
         "id": "ap-1",
         "created_at": "2026-06-24T10:00:00Z",
         "source_id": "src-a",
         "entity_type": "event",
         "dedup_hash": "h1",
-        "raw_json": {"name": "Sismo", "event_type": "earthquake"},
+        "block_keys": [],
         "trust_tier": "A",
         "fetched_at": "2026-06-24T09:59:00Z",
         "confidence_score": 0.8,
@@ -177,11 +182,29 @@ def test_fetch_mapea_columnas_reales_a_record() -> None:
     rec = records[0]
     assert rec["id"] == "ap-1"
     assert rec["dedup_hash"] == "h1"
-    # raw_json -> payload (unico rename semantico).
-    assert rec["payload"] == {"name": "Sismo", "event_type": "earthquake"}
     assert rec["trust_tier"] == "A"
     assert rec["fetched_at"] == "2026-06-24T09:59:00Z"
     assert rec["confidence_score"] == 0.8
+
+
+def test_fetch_no_mapea_raw_json_aunque_venga() -> None:
+    # ADR 0011 / #337: aunque el servidor devolviera raw_json (no se pide), el
+    # Record NO lo carga: el consolidador no parsea el registro de negocio.
+    row = {
+        "id": "ap-1",
+        "created_at": "2026-06-24T10:00:00Z",
+        "entity_type": "event",
+        "dedup_hash": "h1",
+        "raw_json": {"name": "Sismo", "full_name": "PII QUE NO DEBE VIAJAR"},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[row])
+
+    adapter = _adapter(handler)
+    rec = adapter.fetch_aportes_page("Event", 10, ("", ""))[0]
+    assert "payload" not in rec
+    assert "raw_json" not in rec
 
 
 def test_fetch_trust_tier_ausente_degrada_seguro() -> None:
@@ -192,7 +215,7 @@ def test_fetch_trust_tier_ausente_degrada_seguro() -> None:
         "created_at": "2026-06-24T10:00:00Z",
         "entity_type": "event",
         "dedup_hash": "h1",
-        "raw_json": {},
+        "block_keys": [],
     }
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -449,6 +472,9 @@ def test_fetch_person_candidates_envia_filtros_correctos() -> None:
     # bloque, incluidos los ya procesados en corridas previas.
     assert "consolidated_at" not in query
     assert query["entity_type"] == ["eq.person"]
+    # ADR 0011 / #337: sobre + embed del proxy tipado; raw_json no se pide.
+    assert "persons!inner(" in query["select"][0]
+    assert "raw_json" not in query["select"][0]
     assert "or" in query
     or_val = query["or"][0]
     assert 'block_keys.cs.["phon:ev1:abc123"]' in or_val
@@ -470,15 +496,17 @@ def test_fetch_person_candidates_vacio_no_llama() -> None:
 
 
 def test_fetch_person_candidates_mapea_records() -> None:
+    # Forma de respuesta del embed (ADR 0011 / #337): sobre + objeto `persons`
+    # con las columnas del proxy tipado; sin raw_json.
     row = {
         "id": "ap-p1",
         "created_at": "2026-06-24T10:00:00Z",
-        "source_id": "src-a",
-        "entity_type": "person",
-        "dedup_hash": None,
-        "raw_json": {"full_name": "Ana Gonzalez", "event_id": "ev1"},
-        "trust_tier": "B",
         "block_keys": ["phon:ev1:abc123"],
+        "persons": {
+            "event_id": "ev1",
+            "full_name": "Ana Gonzalez",
+            "status": "missing",
+        },
     }
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -492,8 +520,42 @@ def test_fetch_person_candidates_mapea_records() -> None:
     assert len(records) == 1
     rec = records[0]
     assert rec["id"] == "ap-p1"
-    assert rec["payload"] == {"full_name": "Ana Gonzalez", "event_id": "ev1"}
-    assert rec["trust_tier"] == "B"
+    # El embed se aplana al nivel superior (asi lo consume el scoring).
+    assert rec["full_name"] == "Ana Gonzalez"
+    assert rec["event_id"] == "ev1"
+    assert rec["status"] == "missing"
+    assert rec["block_keys"] == ["phon:ev1:abc123"]
+    assert "payload" not in rec
+
+
+def test_flatten_person_embed_objeto() -> None:
+    # PostgREST devuelve el embed uno-a-uno (PK compartida) como objeto.
+    row = {
+        "id": "a1",
+        "created_at": "2026-06-24T10:00:00Z",
+        "block_keys": ["ced:ev1:x"],
+        "persons": {"full_name": "Ana Gonzalez", "status": "missing"},
+    }
+    flat = flatten_person_embed(row)
+    assert flat["full_name"] == "Ana Gonzalez"
+    assert flat["status"] == "missing"
+    assert flat["block_keys"] == ["ced:ev1:x"]
+    assert "persons" not in flat
+
+
+def test_flatten_person_embed_lista_y_precedencia_del_sobre() -> None:
+    # Defensivo: se tolera embed como lista (0/1 filas) y, ante colision de
+    # claves, el sobre de aportes gana (id/created_at son del sobre por contrato).
+    row = {"id": "a1", "persons": [{"full_name": "Ana", "id": "NO-DEBE-PISAR"}]}
+    flat = flatten_person_embed(row)
+    assert flat["full_name"] == "Ana"
+    assert flat["id"] == "a1"
+
+    assert flatten_person_embed({"id": "a1", "persons": []}) == {"id": "a1"}
+
+
+def test_flatten_person_embed_sin_embed_devuelve_el_sobre() -> None:
+    assert flatten_person_embed({"id": "a1"}) == {"id": "a1"}
 
 
 def test_fetch_person_candidates_un_solo_block_key() -> None:

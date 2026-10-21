@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import json
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
@@ -456,20 +457,27 @@ def _person_aporte(
     block_keys: list[str] | None = None,
     include_block_keys: bool = True,
     event_id: str = _EVENT_ID,
-    phonetic_hash: str = "JN",
 ) -> dict[str, Any]:
+    """Fila de aportes con la forma del select embed (ADR 0011 / #337).
+
+    Sobre (id, created_at, block_keys) + objeto ``persons`` con las columnas del
+    proxy tipado — exactamente lo que devuelve ``PERSON_EMBED_SELECT``; raw_json
+    y columnas inexistentes del proxy (p.ej. phonetic_hash) NO aparecen.
+    ``person_record_id`` se acepta por compatibilidad de firma (== aportes.id en
+    la PK compartida) pero no viaja en el select.
+    """
+    del person_record_id
     row = {
         "id": aporte_id,
-        "person_record_id": person_record_id,
-        "entity_type": "person",
-        "full_name": name,
-        "event_id": event_id,
-        "cedula_hmac": cedula_hmac,
-        "last_known_location": "Caracas, Distrito Capital",
-        "phonetic_hash": phonetic_hash,
-        "age_range": {"min": 25, "max": 35},
-        "status": "missing",
         "created_at": created_at,
+        "persons": {
+            "event_id": event_id,
+            "full_name": name,
+            "cedula_hmac": cedula_hmac,
+            "last_known_location": "Caracas, Distrito Capital",
+            "age_range": {"min": 25, "max": 35},
+            "status": "missing",
+        },
     }
     if include_block_keys:
         row["block_keys"] = block_keys or [f"ced:{event_id}:same"]
@@ -486,6 +494,8 @@ class _PersonTransport(httpx.BaseTransport):
         cursor_rows: list[dict[str, Any]] | None = None,
         cursor_get_status: int = 200,
         cursor_post_status: int = 204,
+        watermark_rows: list[dict[str, Any]] | None = None,
+        watermark_get_status: int = 200,
         post_status: int = 201,
         patch_candidate_status: int = 204,
         mark_status: int = 204,
@@ -500,6 +510,15 @@ class _PersonTransport(httpx.BaseTransport):
         self.cursor_rows = cursor_rows or []
         self.cursor_get_status = cursor_get_status
         self.cursor_post_status = cursor_post_status
+        # Watermark del materializer (silver_materialize_state, ADR 0011 / #337).
+        # Default: un watermark en el futuro lejano, para que los tests que no
+        # ejercitan el tope conserven el comportamiento previo (todo visible y
+        # frontera persistible).
+        self.watermark_rows = watermark_rows if watermark_rows is not None else [{
+            "cursor_created_at": "9999-12-31T23:59:59Z",
+            "cursor_id": "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        }]
+        self.watermark_get_status = watermark_get_status
         self.post_status = post_status
         self.patch_candidate_status = patch_candidate_status
         self.mark_status = mark_status
@@ -510,6 +529,7 @@ class _PersonTransport(httpx.BaseTransport):
         self.patch_bodies: list[Any] = []
         self.cursor_get_urls: list[str] = []
         self.cursor_post_bodies: list[Any] = []
+        self.watermark_get_urls: list[str] = []
         self._batch_idx = 0
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
@@ -526,6 +546,9 @@ class _PersonTransport(httpx.BaseTransport):
             batch = self.batches[self._batch_idx] if self._batch_idx < len(self.batches) else []
             self._batch_idx += 1
             return httpx.Response(200, json=batch)
+        if request.method == "GET" and path == "/rest/v1/silver_materialize_state":
+            self.watermark_get_urls.append(str(request.url))
+            return httpx.Response(self.watermark_get_status, json=self.watermark_rows)
         if request.method == "GET" and path == "/rest/v1/consolidation_state":
             self.cursor_get_urls.append(str(request.url))
             return httpx.Response(self.cursor_get_status, json=self.cursor_rows)
@@ -597,7 +620,9 @@ def test_person_cursor_includes_same_timestamp_higher_id() -> None:
 
     assert result.records_read == 2
     second_fetch = [url for url in transport.get_urls if "/rest/v1/aportes" in url][1]
-    assert "or=" in second_fetch
+    # ADR 0011 / #337: la frontera inferior y el tope de watermark viajan como
+    # ramas de un and=(...) (PostgREST no admite dos parametros or=).
+    assert "and=" in second_fetch
     assert "created_at.gt.2024-01-01T00%3A00%3A00Z" in second_fetch
     assert "and%28created_at.eq.2024-01-01T00%3A00%3A00Z%2Cid.gt.0001%29" in second_fetch
 
@@ -716,30 +741,23 @@ def test_person_fatal_upsert_error_aborts_without_marking() -> None:
 
 
 def test_person_fallback_without_block_keys_generates_expected_keys() -> None:
+    # Sin block_keys en el sobre, build_blocks reconstruye claves desde las
+    # columnas del proxy. Solo la clave fuerte (ced:) es reconstruible: el
+    # phonetic_hash no es columna de persons ni de aportes (vive plegado dentro
+    # de block_keys desde el ingest), asi que la clave fonetica no se puede
+    # regenerar desde el embed. En produccion aportes.block_keys es NOT NULL
+    # DEFAULT [] y la fuente de verdad; este fallback cubre mocks/filas raras.
     rows = [
-        _person_aporte(
-            "a1",
-            "person-1",
-            include_block_keys=False,
-            cedula_hmac="same",
-            phonetic_hash="JN",
-        ),
-        _person_aporte(
-            "a2",
-            "person-2",
-            include_block_keys=False,
-            cedula_hmac="same",
-            phonetic_hash="JN",
-        ),
+        _person_aporte("a1", "person-1", include_block_keys=False, cedula_hmac="same"),
+        _person_aporte("a2", "person-2", include_block_keys=False, cedula_hmac="same"),
     ]
     transport = _PersonTransport([rows])
     result = run_person_consolidation(_person_config(), client=_person_client(transport))
 
-    assert result.candidates_inserted_or_updated == 2
+    assert result.candidates_inserted_or_updated == 1
     payloads = transport.post_bodies[0]
     assert {payload["blocking_key"] for payload in payloads} == {
         f"ced:{_EVENT_ID}:same",
-        f"phon:{_EVENT_ID}:JN",
     }
 
 
@@ -924,6 +942,151 @@ def test_person_partner_fetch_error_es_no_fatal() -> None:
     # Nuevo-vs-nuevo se emitio pese al fallo del fetch de companeros.
     assert result.candidates_inserted_or_updated == 1
     assert any("partner_fetch_error" in msg for msg in result.errors)
+
+
+# --- Person ADR 0011 (#337): embed del proxy tipado + tope de watermark ------
+
+
+def test_person_fetch_usa_embed_tipado_sin_raw_json() -> None:
+    # ADR 0011 / #337: el dominio entra SOLO por el proxy tipado. El select de
+    # pagina y el de companeros piden sobre + persons!inner(...), nunca raw_json
+    # ni select=*.
+    rows = [_person_aporte("a1", "person-1"), _person_aporte("a2", "person-2")]
+    transport = _PersonTransport([rows], partners=[_person_aporte("h1", "person-h")])
+    result = run_person_consolidation(_person_config(), client=_person_client(transport))
+
+    assert result.candidates_inserted_or_updated >= 1
+    page_select = parse_qs(urlparse(transport.get_urls[0]).query)["select"][0]
+    partner_select = parse_qs(urlparse(transport.partner_get_urls[0]).query)["select"][0]
+    for select in (page_select, partner_select):
+        assert select.startswith("id,created_at,block_keys,persons!inner(")
+        assert "raw_json" not in select
+        assert select != "*"
+
+
+def test_read_materialize_watermark_lee_singleton() -> None:
+    transport = _PersonTransport(
+        [],
+        watermark_rows=[{
+            "cursor_created_at": "2024-01-06T00:00:00Z",
+            "cursor_id": "wm-1",
+        }],
+    )
+    adapter = SupabasePersonDedupAdapter(_person_client(transport))
+    try:
+        assert adapter.read_materialize_watermark() == ("2024-01-06T00:00:00Z", "wm-1")
+    finally:
+        adapter.close()
+    watermark_url = transport.watermark_get_urls[0]
+    assert "/rest/v1/silver_materialize_state" in watermark_url
+    assert "cursor_created_at" in watermark_url
+
+
+def test_read_materialize_watermark_degrada_a_none() -> None:
+    # Tabla vacia (nunca corrio el materializer), sin permiso o ausente: en todos
+    # los casos el watermark es DESCONOCIDO (None), nunca una excepcion.
+    for status, rows in ((200, []), (403, []), (404, [])):
+        transport = _PersonTransport([], watermark_rows=rows, watermark_get_status=status)
+        adapter = SupabasePersonDedupAdapter(_person_client(transport))
+        try:
+            assert adapter.read_materialize_watermark() is None
+        finally:
+            adapter.close()
+
+
+def test_person_fetch_acotado_al_watermark_del_materializer() -> None:
+    # El tope (created_at, id) <= watermark viaja en el and=(...) del fetch de
+    # pagina: una fila aun no confirmada por el materializer ni se pide.
+    rows = [_person_aporte("a1", "person-1", created_at="2024-01-05T00:00:00Z")]
+    transport = _PersonTransport(
+        [rows],
+        watermark_rows=[{
+            "cursor_created_at": "2024-01-07T00:00:00Z",
+            "cursor_id": "wm-1",
+        }],
+    )
+    run_person_consolidation(_person_config(), client=_person_client(transport))
+
+    assert transport.watermark_get_urls, "no se leyo silver_materialize_state"
+    and_val = parse_qs(urlparse(transport.get_urls[0]).query)["and"][0]
+    assert "created_at.lt.2024-01-07T00:00:00Z" in and_val
+    assert "id.lte.wm-1" in and_val
+    # La frontera persistida es la ultima fila devuelta (<= watermark por
+    # construccion del fetch).
+    assert transport.cursor_post_bodies
+    last = transport.cursor_post_bodies[-1][0]
+    assert last["cursor_created_at"] == "2024-01-05T00:00:00Z"
+
+
+def test_person_watermark_desconocido_no_persiste_frontera() -> None:
+    # Sin watermark (tabla ausente) la corrida sigue emitiendo candidatos
+    # (idempotentes), pero la frontera NO se persiste: avanzarla sin saber hasta
+    # donde proyecto el materializer re-crearia el skip permanente de la fila
+    # materializada tarde.
+    rows = [_person_aporte("a1", "person-1"), _person_aporte("a2", "person-2")]
+    transport = _PersonTransport([rows], watermark_get_status=404)
+    result = run_person_consolidation(_person_config(), client=_person_client(transport))
+
+    assert result.candidates_inserted_or_updated == 1
+    assert transport.cursor_post_bodies == []
+    # Y el fetch va sin tope superior (no hay watermark que aplicar).
+    assert "created_at.lt." not in transport.get_urls[0]
+
+
+def test_person_fila_materializada_tarde_no_se_salta() -> None:
+    # CENTERPIECE del tope de watermark (ADR 0011 / #337). `persons` no tiene
+    # timestamp: si la frontera avanzara mas alla del watermark, un aporte viejo
+    # cuya fila tipada aparece TARDE quedaria detras del cursor y se saltaria
+    # para siempre. Con el tope, la corrida 1 se detiene en el watermark y la
+    # corrida 2 (watermark ya avanzado) recoge la fila tardia.
+    block = f"ced:{_EVENT_ID}:same"
+    early = _person_aporte(
+        "a1", "person-1", created_at="2024-01-05T00:00:00Z", block_keys=[block]
+    )
+    late = _person_aporte(
+        "b1", "person-2", created_at="2024-01-08T00:00:00Z", block_keys=[block]
+    )
+
+    # Corrida 1: el materializer solo confirmo hasta 01-06 (b1 sin fila tipada
+    # aun). El fetch acotado devuelve solo a1 y la frontera queda en a1.
+    transport1 = _PersonTransport(
+        [[early]],
+        watermark_rows=[{
+            "cursor_created_at": "2024-01-06T00:00:00Z",
+            "cursor_id": "wm-1",
+        }],
+    )
+    run_person_consolidation(_person_config(), client=_person_client(transport1))
+
+    and_val = parse_qs(urlparse(transport1.get_urls[0]).query)["and"][0]
+    assert "created_at.lt.2024-01-06T00:00:00Z" in and_val
+    assert transport1.cursor_post_bodies
+    frontier = transport1.cursor_post_bodies[-1][0]
+    assert frontier["cursor_created_at"] == "2024-01-05T00:00:00Z"
+    assert frontier["cursor_id"] == "a1"
+
+    # Corrida 2: b1 ya materializado y watermark avanzado. El fetch arranca en la
+    # frontera persistida (01-05) => b1 cae DENTRO de la ventana (no se salto) y
+    # produce la arista contra a1 via companeros historicos.
+    transport2 = _PersonTransport(
+        [[late]],
+        partners=[early],
+        cursor_rows=[{
+            "cursor_created_at": "2024-01-05T00:00:00Z",
+            "cursor_id": "a1",
+        }],
+        watermark_rows=[{
+            "cursor_created_at": "2024-01-09T00:00:00Z",
+            "cursor_id": "wm-2",
+        }],
+    )
+    result = run_person_consolidation(_person_config(), client=_person_client(transport2))
+
+    and_val2 = parse_qs(urlparse(transport2.get_urls[0]).query)["and"][0]
+    assert "created_at.gt.2024-01-05T00:00:00Z" in and_val2
+    assert result.candidates_inserted_or_updated == 1
+    body = transport2.post_bodies[0][0]
+    assert {body["left_aporte_id"], body["right_aporte_id"]} == {"a1", "b1"}
 
 
 # --- Person config from_env (analogo a Event/Acopio, review de mayerlim) -----

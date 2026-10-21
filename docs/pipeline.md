@@ -913,7 +913,7 @@ referencia dos aportes:
 - `decision` (enum `dedup_decision`, default `pending`), `resolved_by`,
   `second_reviewer`, `resolved_at`: la resolución humana cuando aplica.
 
-**Ruta de lectura (ADR 0011, pendiente #337).** El job conduce `aportes`
+**Ruta de lectura (ADR 0011, implementada en #337).** El job conduce `aportes`
 seleccionando solo columnas del sobre (`id`, `created_at`, `block_keys`) y trae
 el dominio **únicamente** vía embed del proxy tipado (`persons!inner(...)`):
 `raw_json` no se pide ni se parsea. La frontera keyset de `consolidation_state`

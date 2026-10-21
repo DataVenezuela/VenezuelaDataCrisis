@@ -22,9 +22,17 @@ from scrapers.jobs.supabase_adapter import (
     _APORTE_FIELD_MAP,
     _CANONICAL_COLUMNS,
     _ENTITY_TABLES,
+    _ENVELOPE_SELECT,
+    PERSON_EMBED_SELECT,
+    PERSON_PROXY_COLUMNS,
 )
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "backend_schema_dedup.sql"
+
+# El proxy tipado `persons` no existe en las migraciones viejas del fixture: su
+# DDL canonico (schema DESPLEGADO en Supabase) vive en docs/schema.md. El guard
+# del embed (ADR 0011 / #337) parsea ese DDL para no inventar columnas.
+_DEPLOYED_SCHEMA = Path(__file__).parents[2] / "docs" / "schema.md"
 
 
 def _read_schema() -> str:
@@ -123,6 +131,51 @@ def test_aportes_trust_tier_ausente_en_schema_real() -> None:
     # fetched_at y confidence_score tampoco viven en aportes en el schema real.
     assert "fetched_at" not in aportes_cols
     assert "confidence_score" not in aportes_cols
+
+
+def test_envelope_select_solo_columnas_reales_de_aportes() -> None:
+    # ADR 0011 / #337: el select de sobre pide columnas explicitas (nunca *, nunca
+    # raw_json). Cada una debe existir en el schema real de aportes: una columna
+    # inventada seria un 400 42703 en produccion, no un falso-verde.
+    aportes_cols = _columns_of_table(_read_schema(), "aportes")
+    envelope = _ENVELOPE_SELECT.split(",")
+    assert "raw_json" not in envelope
+    for column in envelope:
+        assert column in aportes_cols, (
+            f"columna aportes.{column} del select de sobre NO existe en el "
+            f"schema real; columnas: {sorted(aportes_cols)}"
+        )
+
+
+def test_person_embed_select_usa_columnas_reales() -> None:
+    # ADR 0011 / #337: sobre de aportes + embed del proxy tipado. El sobre se
+    # valida contra el fixture de aportes; las columnas embebidas contra el DDL
+    # DESPLEGADO de public.persons (docs/schema.md, fuente canonica del proxy —
+    # las migraciones viejas del fixture no lo declaran).
+    match = re.fullmatch(
+        r"(?P<envelope>[a-z_,]+),persons!inner\((?P<embed>[a-z_,]+)\)",
+        PERSON_EMBED_SELECT,
+    )
+    assert match, f"PERSON_EMBED_SELECT con forma inesperada: {PERSON_EMBED_SELECT}"
+    assert "raw_json" not in PERSON_EMBED_SELECT
+
+    aportes_cols = _columns_of_table(_read_schema(), "aportes")
+    for column in match.group("envelope").split(","):
+        assert column in aportes_cols, (
+            f"columna aportes.{column} del sobre del embed NO existe en el "
+            f"schema real; columnas: {sorted(aportes_cols)}"
+        )
+
+    deployed = _DEPLOYED_SCHEMA.read_text(encoding="utf-8")
+    persons_cols = _columns_of_table(deployed, "persons")
+    assert persons_cols, "docs/schema.md sin CREATE TABLE public.persons parseable"
+    embed_cols = match.group("embed").split(",")
+    assert set(embed_cols) == set(PERSON_PROXY_COLUMNS)
+    for column in embed_cols:
+        assert column in persons_cols, (
+            f"columna persons.{column} del embed NO existe en el DDL desplegado "
+            f"(docs/schema.md); columnas: {sorted(persons_cols)}"
+        )
 
 
 def test_columnas_canonicas_de_events_existen() -> None:

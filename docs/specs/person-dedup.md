@@ -32,8 +32,8 @@
 > embed del proxy tipado (`persons!inner(...)`). Además, la frontera de §2 se
 > acota al watermark del materializer (`silver_materialize_state`): nunca se
 > avanza más allá de lo ya proyectado (el atraso del materializer es latencia,
-> no filas saltadas). El SQL de §2 refleja la forma objetivo; el código vigente
-> hasta #337 hace `SELECT *` sobre `aportes` y parsea `raw_json`.
+> no filas saltadas). Implementado en #337: el SQL de §2 es la forma vigente de
+> `fetch_batch` / `fetch_partners_by_block_keys` (`select` embed, sin `raw_json`).
 
 ---
 
@@ -90,7 +90,12 @@ LIMIT :batch_size;
   reaparezcan. Ver el hueco residual (nuevo-vs-nuevo cross-página) en la nota de §3.
 - **Degradación graciosa:** si `consolidation_state` falta (404/406) o rechaza el
   acceso (401/403), `read_cursor` devuelve la frontera inicial (scan completo) y el
-  job sigue; nunca aborta ni repite el `400` de `consolidated_at`.
+  job sigue; nunca aborta ni repite el `400` de `consolidated_at`. Si el
+  **watermark** es desconocido (`silver_materialize_state` ausente, sin permiso o
+  vacía), la corrida procesa la ventana visible vía el embed pero **no persiste la
+  frontera**: avanzarla sin saber hasta dónde proyectó el materializer re-crearía
+  el skip permanente de la fila materializada tarde. Los writes son idempotentes,
+  así que la re-lectura de la próxima corrida es solo costo, no duplicados.
 
 ---
 
@@ -114,7 +119,10 @@ Para cada persona, se generan hasta dos block keys:
 - Las block keys se leen de `aportes.block_keys` (ya populado por el staging exporter)
 - Si una fila histórica o un mock no trae `block_keys`, el job las reconstruye
   desde `event_id`, `cedula_hmac` y `phonetic_hash` para compatibilidad. En
-  producción, `aportes.block_keys` es la fuente de verdad.
+  producción, `aportes.block_keys` es la fuente de verdad. Desde #337 la lectura
+  vía embed del proxy solo puede reconstruir la clave fuerte (`ced:`):
+  `phonetic_hash` no es columna de `persons` ni de `aportes` (vive plegado dentro
+  de `block_keys` desde el ingest), así que la clave fonética no se regenera.
 - Una persona puede pertenecer a múltiples bloques (uno por cada block key)
 
 > **Hueco de completitud residual (follow-up):** el fetch de compañeros históricos
